@@ -19,7 +19,7 @@
 7. 09:20 值班员检查 23.20 mm 套筒与实物序号 `QH-E10`，加封条。
 8. 09:30 校际值班表读取证书和箱封，出借日接收有据可查。
 
-演示初始化预置两校、四只目镜、七点表计及一块非生物刻线标准。有一只不同直径的目镜和一只倍率偏移的目镜，可复现拒绝过程。
+演示初始化预置两校、八只目镜（含真正的 10× 与 30× 档位）、七点表计及一块非生物刻线标准。其中 10×/30× 各有一对相对起伏相同的目镜可验证跨档同级，另有一只不同直径、一只倍率偏移（待校准）和一只边缘起伏超阈（待复测）的目镜，可复现拒绝与标记过程。
 
 ## 运行与请求
 
@@ -33,6 +33,8 @@ docker compose exec -T backend python -m scripts.seed_demo
 用 `docker compose port gateway 80` 查网关地址，`GET /health` 查服务，`GET /openapi.json` 查接口字段。通过 `POST /auth/login` 传入 `username`、`password` 获取 Bearer Token。演示账号 `admin`、`operator`、`viewer` 的密码依次为 `admin-wangxu-demo`、`operator-wangxu-demo`、`viewer-wangxu-demo`。
 
 读取 `GET /optical-inventory`、`GET /grid-scans/{code}`。运营人员用 `POST /optical-pairs` 创建申请，在子路由 `/curve-jobs` 提交计算并轮询 `GET /jobs/{id}`。管理员在 `/certificates` 签认，运营人员随后在 `/loan-kits` 封箱。 `GET /optical-pairs/{code}` 返回交接案卷。
+
+混排当班另用 `POST /eyepiece-spectrum/build` 从两校已登记扫描建跨档目镜谱，`GET /eyepiece-spectrum/latest` 和 `GET /eyepiece-spectrum/{id}` 回读每只目镜的等级与名次。建谱为同步事务，48 只目镜在 2 秒内返回（响应头 `X-Build-Duration-Ms` 回报实测耗时）。
 
 | 组件 | 职责 |
 |---|---|
@@ -51,6 +53,21 @@ docker compose exec -T backend python -m scripts.seed_demo
 
 `backend/domain/` 包含器材、刻线读数、互认、借用。`backend/migrations/` 存相关 SQL。孔径和套筒枚举位于 `domain/contracts.py`，数据库约束见迁移 010。拟合与装箱规则在 `response_curve.py`、`optical_comparison.py`、`loan_kits.py`。MIT License，见 [LICENSE](LICENSE)。
 
+## 跨档目镜谱
+
+10× 与 30× 目镜混排时，绝对倍率差没有可比性，因此谱只采用**无量纲相对量**。每只目镜复用二阶 Chebyshev 拟合，取半径 0 与 1.0 处的拟合倍率，计算：
+
+- 相对边缘起伏 `(边缘倍率 − 中心倍率) / 标称倍率 × 100%`。10× 与 30× 只要相对起伏相同，绝对边缘变化相差三倍仍判同一等级（`spectrum_grading.py`，阈值 A ≤ 0.5%、B ≤ 1.0%、超出或拟合 RMSE > 0.08× 判 `retest`）。
+- 标称偏移百分比。中心或边缘偏离标称超过 2% 时打 `nominal_magnification_mismatch` 标记、校准状态记为 `calibration_pending`，但不影响其按起伏得到的等级和名次，目镜仍出现在谱上，不会被藏起来。
+- 拟合不稳定（RMSE 超阈）强制 `retest`，即真实边缘起伏不可信时落到待复测。
+
+名次按等级、相对起伏绝对值、标称偏移、目镜编号稳定排序，每只目镜在批次内名次唯一（1..N）。建谱从每只目镜**最新一份已登记扫描**取数（同日重扫按导出编号确定性去重），对全部输入算 SHA-256 指纹：
+
+- 整个建谱在单事务内完成，任何失败整体回滚，旧版谱、已签证书与封箱记录保持不变；
+- 输入指纹相同的重跑直接返回原批次（`reused=true`），不新增谱版本；事务级咨询锁串行化并发建谱，杜绝重复版本。
+
+谱表为不可变版本表（迁移 040）：`eyepiece_spectrum_batches` 存批次与输入指纹，`eyepiece_spectrum_entries` 存每只目镜的等级、名次、校准状态与全部指标。测试在 `backend/tests/`：评级规则与 48 只/2 秒性能为纯 NumPy 测试可直接运行；设置 `TEST_DATABASE_URL` 后追加运行回滚与幂等的 PostgreSQL 集成测试。
+
 ## 目录结构
 
 ```text
@@ -67,12 +84,17 @@ docker compose exec -T backend python -m scripts.seed_demo
 │   │   ├── routes.py              业务 API 的路由入口
 │   │   ├── grid_evidence.py       保存测试格栅量值和溯源证据
 │   │   ├── response_curve.py      拟合目镜倍率随视场变化的曲线
+│   │   ├── spectrum_grading.py    跨档相对起伏评级规则（纯函数）
+│   │   ├── eyepiece_spectrum.py   版本化目镜谱的构建、指纹幂等与回读
+│   │   ├── spectrum_routes.py     建谱与谱回读 API（2 秒 SLA 响应头）
 │   │   ├── pair_compatibility.py  核验借用目镜及物理插套是否兼容
 │   │   ├── loan_kits.py           整理跨校借用套件与交接记录
 │   │   ├── tasks.py               为 worker 注册本项目的异步任务
 │   │   └── seed.py                准备业务演示数据
 │   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖光学库存、倍率测量和跨校互认
-│   │   └── 001_core.sql           创建账号、审计事件和任务队列表
+│   │   ├── 001_core.sql           创建账号、审计事件和任务队列表
+│   │   └── 040_eyepiece_spectrum.sql  创建不可变目镜谱批次与条目表
+│   ├── tests/                     评级、建谱、路由与 HTTP 层测试
 │   └── scripts/                   演示环境初始化命令
 │       └── seed_demo.py           初始化演示账号并导入业务样例
 ├── gateway/                       Nginx 网关配置
